@@ -1,5 +1,7 @@
 name: Windows venv-holder live E2E
 
+# TEMPORARY proof workflow on wine2e/custodian-flake-greptile only (never merged).
+
 # ON-DEMAND ONLY (fleet-update #91277, venv-holder consolidation work).
 #
 # Runs the live venv-holder E2E suite on a real windows-latest runner:
@@ -43,7 +45,7 @@ jobs:
   venv-holder-e2e:
     name: venv-holder live E2E (windows-latest)
     runs-on: blacksmith-32vcpu-windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -59,61 +61,35 @@ jobs:
           test-environment: 'true'
           prune-python-cache: true
 
-      - name: Run venv-holder live E2E
-        # Canonical runner (scripts/run_tests.sh) — never bare pytest: it
-        # enforces credential hygiene, TZ, temp HERMES_HOME and subprocess
-        # isolation. The live files are host-marked windows-only, so the
-        # runner collects them on this runner instead of skipping them.
+      - name: Base leg vs fixed leg, retries off, under process churn
         shell: bash
         run: |
           set -uo pipefail
-          bash scripts/run_tests.sh \
-            tests/hermes_cli/test_venv_holder_windows_live.py \
-            tests/hermes_cli/test_taskkill_identity_windows_live.py \
-            tests/hermes_cli/test_git_trampoline_windows_live.py \
-            tests/hermes_cli/test_gateway_identity_windows_live.py \
-            tests/pm/test_held_entry_windows_live.py
-
-      - name: Run PM store ACL live E2E (#122935)
-        # An entry installed from this elevated session must stay readable and executable for
-        # a standard-user token; independent of the lanes above.
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -uo pipefail
-          bash scripts/run_tests.sh tests/pm/test_store_acl_windows_live.py tests/pm/test_filesystem_inherit_acl.py
-
-      - name: Run Telegram CLOSE-WAIT reconnect live E2E (#87057)
-        shell: bash
-        run: |
-          set -uo pipefail
-          bash scripts/run_tests.sh tests/gateway/test_telegram_closewait_windows_live.py
-
-      - name: Run background-executor spawn parity live E2E (#70716)
-        shell: bash
-        run: |
-          set -uo pipefail
-          bash scripts/run_tests.sh tests/terminal_backends/test_process_registry_windows_live.py
-
-      - name: Turn Windows long paths off for later steps (#130242)
-        # The runner image turns LongPathsEnabled on; 0 is the Windows default
-        # most users have. A process reads the value when it starts, so only
-        # later steps see it. Keep this step after every lane that expects the
-        # image's setting. It does not depend on those lanes passing.
-        id: long_paths_off
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          reg add 'HKLM\SYSTEM\CurrentControlSet\Control\FileSystem' /v LongPathsEnabled /t REG_DWORD /d 0 /f
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem').LongPathsEnabled
-
-      - name: Run PM long-path live E2E with long paths off (#130242)
-        # The test first asserts RtlAreLongPathsEnabled() is false in its own
-        # process, so this step cannot pass if the step above did not take.
-        # ``-m`` replaces pyproject's addopts, which deselect ``integration``.
-        if: ${{ !cancelled() && steps.long_paths_off.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -uo pipefail
-          bash scripts/run_tests.sh tests/pm/test_long_paths_windows_live.py -- -m "platforms and integration" -v
+          BASE=dff29d41c6631ccc008c208025444e2d7a49eb71
+          S=scripts/desktop-update/marker-claim.ps1
+          W=tests/scripts/desktop_update/test_desktop_update_windows_marker.py
+          O=tests/scripts/desktop_update/test_desktop_update_windows_marker_ops.py
+          git fetch -q --depth=50 origin "$BASE" || true
+          cp $S fixed-claim.ps1
+          for c in 1 2 3 4 5 6; do ( while [ ! -f stop-churn ]; do cmd //c exit >/dev/null 2>&1; done ) & done
+          one() {  # leg file test-k lane iterations
+            local leg=$1 f=$2 k=$3 l=$4 n=$5 pass=0 fail=0
+            for i in $(seq 1 $n); do
+              if HERMES_TEST_FILE_RETRIES=0 bash scripts/run_tests.sh "$f" -k "$k" > "run-$leg-$k-$l-$i.log" 2>&1; then pass=$((pass+1)); else fail=$((fail+1)); grep -hE "^E  " "run-$leg-$k-$l-$i.log" | head -2; fi
+              grep -h "Summary" "run-$leg-$k-$l-$i.log" | tail -1
+            done
+            echo "TALLY leg=$leg test=$k pass=$pass fail=$fail"
+          }
+          for leg in base fixed; do
+            if [ "$leg" = base ]; then git show "$BASE:$S" > $S; else cp fixed-claim.ps1 $S; fi
+            git diff --stat -- $S
+            one $leg $O test_release_never_hands_the_claim_to_a_delegate_the_caller_saw_exit 1 15
+            lanes=""
+            for l in 1 2 3; do one $leg $W test_custodian_releases_the_marker_when_another_process_reuses_the_update_pid $l 6 > "lane-$leg-reuse-$l.txt" 2>&1 & lanes="$lanes $!"; done
+            for l in 1 2 3; do one $leg $W test_script_killed_right_after_spawning_the_update_leaves_a_live_marker $l 5 > "lane-$leg-kill-$l.txt" 2>&1 & lanes="$lanes $!"; done
+            wait $lanes
+            cat lane-$leg-*.txt
+            echo "PROOF leg=$leg reuse fails=$(cat lane-$leg-reuse-*.txt | grep -o 'fail=[0-9]*' | cut -d= -f2 | awk '{s+=$1} END {print s}')/18"
+            echo "PROOF leg=$leg kill fails=$(cat lane-$leg-kill-*.txt | grep -o 'fail=[0-9]*' | cut -d= -f2 | awk '{s+=$1} END {print s}')/15"
+          done
+          touch stop-churn
